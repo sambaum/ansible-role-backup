@@ -211,7 +211,7 @@ else
 		--max-time 10 \
 		--fail \
 		--show-error \
-		--data-raw "OK: File size $FILESIZE was {{ backup_healthchecks_min_file_size }}{% if backup_healthchecks_max_file_size > 0 %} and {{ backup_healthchecks_max_file_size }}{% endif %}" \
+		--data-raw "OK: File size $FILESIZE is between {{ backup_healthchecks_min_file_size }}{% if backup_healthchecks_max_file_size > 0 %} and {{ backup_healthchecks_max_file_size }}{% endif %}" \
 		{{ backup_healthchecks_protocol }}://{{ backup_healthchecks_host }}:{{ backup_healthchecks_port }}/ping/{{ backup_healthchecks_push_id }}
 fi
 
