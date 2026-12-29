@@ -32,6 +32,6 @@
     job: "{{ backup_path }}/backup.sh"
     state: "{{ backup_cron_job_state }}"
 
-- name: Include Remote Backup Fetch
-  ansible.builtin.include_tasks: backup-remote-fetch.yml
-  when: backup_remote_fetch
+- name: Include Backup Pull
+  ansible.builtin.include_tasks: backup-pull.yml
+  when: backup_pull

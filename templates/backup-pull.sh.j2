@@ -1,0 +1,150 @@
+#!/bin/bash
+#
+# {{ ansible_managed }}
+#
+# Pulls backups of remote hosts over SSH. Nothing is installed on the remote
+# hosts: tar runs there, streams the archive to stdout and it is written here.
+# Every remote host gets its own folder below {{ backup_target_path }}.
+#
+set -uo pipefail
+umask 077
+
+SSH=/usr/bin/ssh
+CURL=/usr/bin/curl
+LOGGER=/usr/bin/logger
+MKDIR=/usr/bin/mkdir
+MKTEMP=/usr/bin/mktemp
+MV=/usr/bin/mv
+RM=/usr/bin/rm
+FIND=/usr/bin/find
+LOG_TAG="backup-pull-script"
+
+log() {
+	local level="$1"
+	shift
+	local message="$*"
+
+	local ts pid
+	ts=$(date +"%Y-%m-%d %H:%M:%S")
+	pid=$$
+
+	echo "$ts [$pid] [$level] backup-pull: $message"
+	$LOGGER -t "$LOG_TAG" -p "user.$level" "[$pid] backup-pull: $message"
+}
+
+# Healthchecks ping. $1 = push id (empty = disabled), $2 = suffix (start, fail, ...), $3 = body
+hc_ping() {
+	local push_id="$1"
+	local suffix="${2:-}"
+	local body="${3:-}"
+
+	[ -n "$push_id" ] || return 0
+
+	$CURL \
+		--output /dev/null \
+		--silent \
+		--retry 5 \
+		--max-time 10 \
+		--fail \
+		--show-error \
+		--data-raw "$body" \
+		"{{ backup_healthchecks_protocol }}://{{ backup_healthchecks_host }}:{{ backup_healthchecks_port }}/ping/$push_id${suffix:+/$suffix}" ||
+		log warning "Healthchecks ping failed (suffix: ${suffix:-ok})"
+}
+
+# Runs on the remote host. Paths are relative to / so the archive can be restored anywhere.
+# --ignore-failed-read: a path missing on one host is a warning, not a failed backup.
+REMOTE_TAR_CMD=$(
+	cat <<'EOF'
+cd / && tar --create --gzip --preserve-permissions --ignore-failed-read --file - {% for item in backup_pull_exclude_items %}--exclude='{{ item }}' {% endfor %}{% for path in backup_pull_paths %}{{ path | regex_replace('^/', '') }} {% endfor %}
+
+EOF
+)
+
+# Informational, restore-planning output (best effort).
+REMOTE_INFO_CMD=$(
+	cat <<'EOF'
+{% for command in backup_pull_info_commands %}
+echo '### {{ command }}'
+{{ command }} 2>&1
+echo
+{% endfor %}
+true
+EOF
+)
+
+pull_host() {
+	local host="$1"
+	local push_id="$2"
+	local dir="{{ backup_target_path }}/$host"
+	local stamp archive info err_file rc size
+
+	stamp=$(date +%F)
+	archive="$dir/backup-$host-$stamp.tar.gz"
+	info="$dir/info-$host-$stamp.txt"
+
+	if ! $MKDIR -p "$dir"; then
+		log err "$host: cannot create $dir"
+		hc_ping "$push_id" fail "Cannot create $dir"
+		return 1
+	fi
+
+	log info "$host: starting backup"
+	hc_ping "$push_id" start
+
+	err_file=$($MKTEMP)
+	$RM -f "$archive.partial" "$info.partial"
+
+	$SSH {{ backup_pull_ssh_options }} "{{ backup_pull_ssh_user }}@$host" "$REMOTE_TAR_CMD" >"$archive.partial" 2>"$err_file"
+	rc=$?
+
+	# tar: 0 = ok, 1 = a file changed while being read (harmless), 2+ = fatal. ssh: 255 = connection failed.
+	if [ $rc -gt 1 ]; then
+		log err "$host: backup failed (exit code $rc): $(head -c 1000 "$err_file")"
+		hc_ping "$push_id" fail "Backup of $host failed (exit code $rc): $(head -c 1000 "$err_file")"
+		$RM -f "$archive.partial" "$err_file"
+		return 1
+	fi
+
+	size=$(stat --printf="%s" "$archive.partial")
+
+	if [ "$size" -lt {{ backup_pull_healthchecks_min_file_size }} ]; then
+		log err "$host: archive too small ($size bytes), keeping previous backups"
+		hc_ping "$push_id" fail "File size too small ($size), should be larger than {{ backup_pull_healthchecks_min_file_size }}"
+		$RM -f "$archive.partial" "$err_file"
+		return 1
+{% if backup_pull_healthchecks_max_file_size > 0 %}
+	elif [ "$size" -gt {{ backup_pull_healthchecks_max_file_size }} ]; then
+		log err "$host: archive too large ($size bytes), keeping previous backups"
+		hc_ping "$push_id" fail "File size too large ($size), it should be smaller than {{ backup_pull_healthchecks_max_file_size }}"
+		$RM -f "$archive.partial" "$err_file"
+		return 1
+{% endif %}
+	fi
+
+	# Only now replace the same-day archive; earlier days are never touched by a failed run.
+	$MV -f "$archive.partial" "$archive"
+
+	if ! $SSH {{ backup_pull_ssh_options }} "{{ backup_pull_ssh_user }}@$host" "$REMOTE_INFO_CMD" >"$info.partial" 2>>"$err_file"; then
+		log warning "$host: could not collect host info: $(head -c 500 "$err_file")"
+		$RM -f "$info.partial"
+	else
+		$MV -f "$info.partial" "$info"
+	fi
+
+	# Prune only after a successful run, so a streak of failures can never empty the folder.
+	$FIND "$dir" -maxdepth 1 -type f \
+		\( -name "backup-$host-*.tar.gz" -o -name "info-$host-*.txt" -o -name '*.partial' \) \
+		-mtime +{{ backup_pull_keep_days }} -delete
+
+	log info "$host: backup successful ($size bytes): $archive"
+	hc_ping "$push_id" "" "OK: $host, file size $size is between {{ backup_pull_healthchecks_min_file_size }}{% if backup_pull_healthchecks_max_file_size > 0 %} and {{ backup_pull_healthchecks_max_file_size }}{% endif %}"
+	$RM -f "$err_file"
+}
+
+FAILED=0
+{% for target in backup_pull_targets %}
+pull_host "{{ target.host }}" "{{ target.healthchecks_push_id | default('') }}" || FAILED=1
+{% endfor %}
+
+exit $FAILED

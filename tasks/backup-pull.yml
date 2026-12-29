@@ -1,0 +1,24 @@
+- name: Check backup pull configuration.
+  ansible.builtin.assert:
+    that:
+    - backup_pull_targets | length > 0
+    - backup_pull_paths | length > 0
+    fail_msg: "backup_pull needs backup_pull_targets and backup_pull_paths."
+
+- name: Copy backup pull script to server.
+  ansible.builtin.template:
+    src: backup-pull.sh.j2
+    dest: "{{ backup_path }}/backup-pull.sh"
+    owner: "{{ backup_user }}"
+    group: "{{ backup_user }}"
+    mode: "0744"
+
+- name: Configure backup pull cron job.
+  ansible.builtin.cron:
+    name: "Backup pull cron job"
+    minute: "{{ backup_pull_minute }}"
+    hour: "{{ backup_pull_hour }}"
+    day: "{{ backup_pull_day }}"
+    user: "{{ backup_user }}"
+    job: "{{ backup_path }}/backup-pull.sh"
+    state: "{{ backup_pull_cron_job_state }}"
